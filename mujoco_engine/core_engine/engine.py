@@ -420,14 +420,387 @@ class Mujoco_Engine:
             return
         M0, a, eps, pairs, v6, law, L, trail, base = self._scrub; m = self.mj_model._model; d = self.mj_data._data
         if law == 1:
+            if not hasattr(self, '_cflip_law1_checked'):   # 2026-11-28: the caster flip scrub needs the per-hub law (warned once)
+                self._cflip_law1_checked = True
+                try: p_ = rospy.get_param('/mujoco/caster_flip_scrub', None)
+                except Exception: p_ = None
+                if p_: rospy.logwarn("MuJoCo engine: /mujoco/caster_flip_scrub ignored (the cart-rate scrub law has no per-caster state)")
+                self._caster_align_cfg()   # 2026-11-28: /mujoco/caster_align is not available with this law either (it warns once)
+                self._line_contact_cfg()   # 2026-11-28: nor /mujoco/wheel_line_contact (it warns once)
             mujoco.mj_objectVelocity(m, d, mujoco.mjtObj.mjOBJ_BODY, base, v6, 0); w = v6[2]; vx, vy = v6[3], v6[4]
             d.xfrc_applied[base, 3:6] = [0.0, 0.0, -M0*(L/trail)*w*a/np.sqrt((w*a)**2 + vx**2 + vy**2 + (L*w)**2 + eps**2)]
             return
         fac = self._scrub_noise_factors(float(d.time), len(pairs))   # 2026-11-24: 1 for every caster unless /mujoco/caster_scrub_noise is set
+        lc_ = self._line_contact_cfg()   # 2026-11-28: the wheel line contact (/mujoco/wheel_line_contact): M0 := M_caster; unset: None, as before
+        if lc_ is not None:
+            M0 = lc_['M_caster']
+            hn_ = self._line_hub_noise(lc_, float(d.time))   # the hubs' random torques (N m), one per caster
+        ca_ = self._caster_align_cfg()   # 2026-11-28: the caster alignment law (/mujoco/caster_align): M0 x m0_scale while active; unset: M0
+        if ca_ is not None:
+            M0 = M0*ca_['m0_scale']
+        flip = self._caster_flip_factors(m, d, pairs)   # 2026-11-28: None (the law above unchanged) unless /mujoco/caster_flip_scrub is set
         for i_c, (hb, wb) in enumerate(pairs):
             mujoco.mj_objectVelocity(m, d, mujoco.mjtObj.mjOBJ_BODY, hb, v6, 0); w = v6[2]
             mujoco.mj_objectVelocity(m, d, mujoco.mjtObj.mjOBJ_BODY, wb, v6, 0); v = np.hypot(v6[3], v6[4])
-            d.xfrc_applied[hb, 3:6] = [0.0, 0.0, -M0*fac[i_c]*w*a/np.sqrt((w*a)**2 + v**2 + eps**2)]
+            if lc_ is not None:   # 2026-11-28: line contact: M_caster x the other factors x the static factor(w), + the hub's random torque
+                f_ = fac[i_c]*(1.0 if flip is None else flip[i_c])*self._line_static_factor(w, lc_['r_s'], lc_['w_s'])
+                d.xfrc_applied[hb, 3:6] = [0.0, 0.0, -M0*f_*w*a/np.sqrt((w*a)**2 + v**2 + eps**2) + hn_[i_c]]
+            elif flip is None:
+                d.xfrc_applied[hb, 3:6] = [0.0, 0.0, -M0*fac[i_c]*w*a/np.sqrt((w*a)**2 + v**2 + eps**2)]
+            else:
+                d.xfrc_applied[hb, 3:6] = [0.0, 0.0, -M0*fac[i_c]*flip[i_c]*w*a/np.sqrt((w*a)**2 + v**2 + eps**2)]
+
+    @staticmethod
+    def _caster_flip_cos(p_hub, p_whl, v_pivot):
+        # 2026-11-28: (v_roll, v_perp, cos_delta) of one caster from the world positions of its pivot (the hub body's frame origin = the swivel
+        # joint) and of its wheel (the wheel body's frame origin = the wheel's centre, the trail away from the pivot), and the pivot's world
+        # velocity. The wheel's rolling direction e = the horizontal unit vector FROM THE WHEEL TO THE PIVOT: a caster that trails its pivot
+        # (the normal rolling state) has its pivot moving along +e (v_roll > 0, cos_delta -> +1); a caster pushed backwards, which still has
+        # to flip round, has v_roll < 0 (cos_delta -> -1). v_perp = the pivot's horizontal speed across e (its sign does not matter).
+        ex, ey = p_hub[0] - p_whl[0], p_hub[1] - p_whl[1]; n = np.hypot(ex, ey)
+        ex, ey = ex / n, ey / n
+        v_roll = v_pivot[0]*ex + v_pivot[1]*ey; v_perp = -v_pivot[0]*ey + v_pivot[1]*ex
+        return v_roll, v_perp, v_roll / np.sqrt(v_roll**2 + v_perp**2 + 0.02**2)
+
+    def _caster_flip_factors(self, m, d, pairs):
+        # 2026-11-28 (user: "Steps 2 and 3." answering the proposal: "2. Model: make the caster flip resistance stronger and longer in the MPC's
+        # model after a change to reverse ... 3. Step 17: add a variant that puts the unexplained yaw torque into the flip phase"): optional
+        # CASTER FLIP SCRUB, in the plant (the MPC's own variant: cart_mpc_V32_3_22 / caster_model_V2, set entry mpc_scrub_flip_gain). On the
+        # robot (runs 2026-11-27) the cart's yaw barely answers the hand's torque for the first 0.3-0.5 m after a change to reverse, while
+        # the casters swing round; this puts extra scrub resistance into that phase. rosparam "/mujoco/caster_flip_scrub" = [k, m0_scale]:
+        # in the per-hub law above each caster's M0 is multiplied by m0_scale * f_flip, f_flip = 1 + (k - 1) 0.5 (1 - cos_delta),
+        # cos_delta = v_roll / sqrt(v_roll^2 + v_perp^2 + eps_f^2), eps_f 0.02 m/s, from the simulated caster's own state ("_caster_flip_cos":
+        # v_roll the pivot's signed speed along the wheel's rolling direction, positive when the wheel trails): 1 for an aligned trailing
+        # caster, k for one pointing exactly the wrong way. It multiplies together with the noisy scrub's factor, at every step (not only
+        # after the first hold request: it is physics, not a disturbance). E.g. [3, 0.5]: the offline fit's law (M0 x 0.5, flip gain 3).
+        # Not available with the cart-rate law ("caster_scrub_law" = 1: a warning there). Unset (default): None, nothing computed.
+        # One-time debug lines: cos_delta etc. of each caster at the first active call and at the first call with a pivot faster than
+        # 0.05 m/s (a cart rolling forward with trailing casters must show cos_delta near +1; near -1 there would mean an inverted sign).
+        if not hasattr(self, '_cflip'):
+            self._cflip = None
+            try: p_ = rospy.get_param('/mujoco/caster_flip_scrub', None)
+            except Exception: p_ = None
+            if p_:
+                try:
+                    k, s0 = float(p_[0]), float(p_[1])
+                    self._cflip = dict(k=k, s0=s0, v6=np.zeros(6), dbg=2)
+                    rospy.loginfo("MuJoCo engine: caster flip scrub: M0 x %.3f x (1 + (%.3f - 1) 0.5 (1 - cos_delta)), eps_f 0.02 m/s, %d casters" % (s0, k, len(pairs)))
+                except Exception as e_:
+                    rospy.logwarn("MuJoCo engine: /mujoco/caster_flip_scrub not applied (%r)" % (e_,))
+        C_ = self._cflip
+        if C_ is None:
+            return None
+        k, s0, v6 = C_['k'], C_['s0'], C_['v6']; out = np.empty(len(pairs)); dbg = []
+        for i_c, (hb, wb) in enumerate(pairs):
+            mujoco.mj_objectVelocity(m, d, mujoco.mjtObj.mjOBJ_XBODY, hb, v6, 0)   # the hub's frame origin = the pivot; [ang; lin], world frame
+            v_roll, v_perp, cd = self._caster_flip_cos(d.xpos[hb], d.xpos[wb], v6[3:5])
+            out[i_c] = s0*(1.0 + (k - 1.0)*0.5*(1.0 - cd))
+            dbg.append((v_roll, v_perp, cd, out[i_c]))
+        if C_['dbg'] == 2 or (C_['dbg'] == 1 and max(np.hypot(q[0], q[1]) for q in dbg) > 0.05):
+            rospy.loginfo("MuJoCo engine: caster flip scrub (%s, t %.3f s): " % ('first call' if C_['dbg'] == 2 else 'first call with a pivot > 0.05 m/s', float(d.time))
+                          + "; ".join("caster %d v_roll %+.4f v_perp %+.4f cos_delta %+.3f factor %.3f" % ((i_c,) + q) for i_c, q in enumerate(dbg)))
+            C_['dbg'] -= 1
+        return out
+
+    def _apply_cart_yaw_noise(self):
+        # 2026-11-28 (user: "Find why the carts' control models' behavior differs so much from the actual plant" -> the MuJoCo
+        # counterfactuals, "Step 1 can be done now"): optional RANDOM YAW TORQUE ON THE CART, in the plant only. On the robot (runs
+        # 2026_11_27_1-4, rigid handle) the cart's yaw balance I0 w_dot + m dx (v w + h w^2) - h m v_dot leaves about 1.3 N m rms that no
+        # modelled term explains (casters, friction, rolling resistance, handle friction, base-cart twist, floor slope), as large as the
+        # hand's push torque; MuJoCo's cart has no such term. rosparam "/mujoco/cart_yaw_torque_noise" = [sigma (N m), tau_s, seed]: an
+        # Ornstein-Uhlenbeck torque (mean 0, standard deviation sigma, correlation time tau_s) about the world vertical on "cart/base_link",
+        # sampled on a 10 ms grid of simulated time from the controller's first hold request (as the noisy caster scrub), from numpy's
+        # default_rng(seed): the SAME seed gives the SAME torque in every run. Not available with the cart-rate scrub law ("caster_scrub_law"
+        # = 1 writes the same body's torque): a warning, nothing applied. Unset (default) or before the first hold request: no torque.
+        if not hasattr(self, '_cynoise'):
+            self._cynoise = None
+            try: p_ = rospy.get_param('/mujoco/cart_yaw_torque_noise', None)
+            except Exception: p_ = None
+            if p_:
+                sc = getattr(self, '_scrub', None)
+                if sc is not None and sc[5] == 1:
+                    rospy.logwarn("MuJoCo engine: /mujoco/cart_yaw_torque_noise ignored (the cart-rate scrub law uses the cart body's torque)")
+                else:
+                    try:
+                        base = self.mj_model._model.body('cart/base_link').id
+                        sig, tau, seed = float(p_[0]), float(p_[1]), int(p_[2]); dt = 0.01; a_ = float(np.exp(-dt / tau))
+                        self._cynoise = dict(base=base, a=a_, b=sig*float(np.sqrt(1.0 - a_*a_)), dt=dt, rng=np.random.default_rng(seed),
+                                             seq=[sig*float(np.random.default_rng(seed + 1000003).standard_normal())])
+                        rospy.loginfo("MuJoCo engine: random cart yaw torque: sigma %.2f N m, correlation %.2f s, seed %d, from the first hold request" % (sig, tau, seed))
+                    except Exception as e_:
+                        rospy.logwarn("MuJoCo engine: /mujoco/cart_yaw_torque_noise not applied (%r)" % (e_,))
+        # 2026-11-28: the cart's yaw torque xfrc_applied[cart base, 5] is written in ONE place, _cart_yaw_write (this noise + the caster
+        # alignment law's counter torque, /mujoco/caster_align); with the alignment law unset it writes exactly what this function wrote.
+        C_ = self._cynoise
+        if C_ is None:
+            self._cart_yaw_write(None)
+            return
+        d = self.mj_data._data; t = float(d.time); t0 = getattr(self, '_noise_t0_sim', None)
+        if t0 is None or t < t0:
+            self._cart_yaw_write(0.0)
+            return
+        k = int((t - t0) / C_['dt'])
+        while len(C_['seq']) <= k:
+            C_['seq'].append(C_['a']*C_['seq'][-1] + C_['b']*float(C_['rng'].standard_normal()))
+        self._cart_yaw_write(C_['seq'][k])
+
+    def _cart_yaw_write(self, tn):
+        # 2026-11-28: the single writer of the cart's yaw torque about the world vertical, xfrc_applied[cart/base_link, 5]: tn = the random yaw
+        # torque (_apply_cart_yaw_noise; None = that feature unset), ta = the caster alignment law's counter torque (_caster_align_torque;
+        # None = unset), tr = the rear wheels' line-contact scrub (_rear_line_torque, /mujoco/wheel_line_contact; None = unset).
+        # All None: nothing written (as before); tr None: exactly the code before (only tn: tn; only ta: ta; both: tn + ta); with tr: the
+        # sum of the set ones (tn + tr, ta + tr, tn + ta + tr) or tr alone.
+        # Called once per physics step from _apply_cart_yaw_noise (whichever feature is set), so the order of the sources does not matter.
+        ta = self._caster_align_torque()
+        tr = self._rear_line_torque()
+        if tr is None:
+            if ta is None:
+                if tn is not None:
+                    self.mj_data._data.xfrc_applied[self._cynoise['base'], 5] = tn
+                return
+            self.mj_data._data.xfrc_applied[self._calign['base'], 5] = ta if tn is None else tn + ta
+            return
+        tot = tr
+        if tn is not None: tot = tot + tn
+        if ta is not None: tot = tot + ta
+        self.mj_data._data.xfrc_applied[self._lcontact['base'], 5] = tot
+
+    @staticmethod
+    def _align_z_step(z, v, dt, s0):
+        # 2026-11-28: one explicit-Euler step of the casters' collective alignment z (caster_model_V3: dz/dt = (v - |v| z) / s0, |v| smooth:
+        # sqrt(v^2 + 1e-6)); z -> +1 rolling forward, -1 reversing, lagging a change of direction by the length s0.
+        return z + dt*(v - np.sqrt(v*v + 1e-6)*z)/s0
+
+    @staticmethod
+    def _align_rho(z, v, A_rev, A_fwd, c0, rho_min=0.05, v0=0.03):
+        # 2026-11-28: (mu, rho) of the alignment law (caster_model_V3.rho_np with x = 1 - z): mu = 0.5 (1 - z tanh(v / v0)),
+        # A = A_fwd + (A_rev - A_fwd) 0.5 (1 - tanh(v / v0)), rho = max_smooth(rho_min, 1 - c0 - A mu) (smoothing 1e-4).
+        th = np.tanh(v/v0); mu = 0.5*(1.0 - z*th); A = A_fwd + (A_rev - A_fwd)*0.5*(1.0 - th); y = 1.0 - c0 - A*mu
+        return mu, 0.5*(y + rho_min + np.sqrt((y - rho_min)**2 + 1e-4))
+
+    def _caster_align_cfg(self):
+        # 2026-11-28 (user: "'The flip still lasts as long as the caster trail kinematics say; making it longer needs a separate change.' -
+        # explore options and try them."): optional CASTER ALIGNMENT LAW in the plant (the MPC's own variant: cart_mpc_V32_3_23 /
+        # caster_model_V3, set entry mpc_caster_law 'align'). rosparam "/mujoco/caster_align" = [A_rev, A_fwd, c0, s0, m0_scale], read once
+        # here (None when unset or unusable). Robot runs 2026-11-27: right after a change to reverse the cart's yaw barely answers the hand's
+        # torque for about 0.5 m rolled; the law: one state z of the casters' collective alignment, integrated with the physics step from the
+        # cart's forward speed v (dz/dt = (v - |v| z) / s0, from z = +1 at the start of the simulation), and the hand's yaw torque on the cart
+        # attenuated to rho tau_hand: a counter torque -(1 - rho) tau_hand about the world vertical on "cart/base_link" (_caster_align_torque),
+        # rho = max_smooth(0.05, 1 - c0 - A(v) mu), mu = 0.5 (1 - z tanh(v / 0.03)). While active, the per-hub scrub's M0 is multiplied by
+        # m0_scale (the law replaces most of the scrub), composing with the noisy scrub's and the flip scrub's factors.
+        # Not available with the cart-rate scrub law ("caster_scrub_law" = 1 writes the cart body's torque): a warning, None.
+        if hasattr(self, '_calign'):
+            return self._calign
+        self._calign = None
+        try: p_ = rospy.get_param('/mujoco/caster_align', None)
+        except Exception: p_ = None
+        if not p_:
+            return None
+        sc = getattr(self, '_scrub', None)
+        if sc is not None and sc[5] == 1:
+            rospy.logwarn("MuJoCo engine: /mujoco/caster_align ignored (the cart-rate scrub law uses the cart body's torque)")
+            return None
+        try:
+            A_rev, A_fwd, c0, s0, m0s = [float(q) for q in p_]
+            if not s0 > 0: raise ValueError('s0 must be > 0')
+            m = self.mj_model._model; base = m.body('cart/base_link').id
+            # the geoms of the robot's tool (names "tool/...", the tool holder's prongs and plate) and of the cart (every body in the subtree of
+            # "cart/base_link": handle, poles, bed, casters, wheels)
+            in_cart = np.zeros(m.nbody, dtype=bool)
+            for b in range(m.nbody):
+                c = b
+                while c > 0 and c != base: c = int(m.body_parentid[c])
+                in_cart[b] = (c == base)
+            g_cart = in_cart[np.asarray(m.geom_bodyid, dtype=int)]
+            g_tool = np.array([(m.geom(i).name or '').startswith('tool/') for i in range(m.ngeom)], dtype=bool)
+            if not g_tool.any(): raise ValueError('no "tool/..." geoms in the model')
+            self._calign = dict(A_rev=A_rev, A_fwd=A_fwd, c0=c0, s0=s0, m0_scale=m0s, base=base, g_cart=g_cart, g_tool=g_tool,
+                                z=1.0, tau_f=0.0, tc=0.02, dt=float(m.opt.timestep), v6=np.zeros(6), f6=np.zeros(6), dbg=True)
+            rospy.loginfo("MuJoCo engine: caster alignment law: A_rev %.3f, A_fwd %.3f, c0 %.3f, s0 %.3f m, v0 0.03 m/s, rho_min 0.05; scrub M0 x %.3f;"
+                          " hand torque from %d tool geoms on %d cart geoms, low-pass 0.02 s" % (A_rev, A_fwd, c0, s0, m0s, int(g_tool.sum()), int(g_cart.sum())))
+        except Exception as e_:
+            self._calign = None
+            rospy.logwarn("MuJoCo engine: /mujoco/caster_align not applied (%r)" % (e_,))
+        return self._calign
+
+    def _caster_align_tau_hand(self, m, d, C_):
+        # 2026-11-28: the hand's yaw torque on the cart, tau_hand (N m, about the world vertical through the rear-axle mid-point = the frame
+        # origin of "cart/base_link"; its fixed rear wheels' hubs are at model x = 0), from the contact forces between the robot's tool geoms
+        # and any cart geom (as _log_yaw_forces sums the tool-handle contacts: mj_contactForce in the contact frame, rotated to the world: the
+        # force of geom1 on geom2; the force ON THE CART is that or its negative). These are the contacts of the PREVIOUS physics step (d.contact
+        # after mj_step holds the forces solved at that step's start state), so the counter torque lags the hand by one step (1 ms).
+        ncon = int(d.ncon)
+        if ncon == 0:
+            return 0.0
+        g1 = np.asarray(d.contact.geom1[:ncon], dtype=int); g2 = np.asarray(d.contact.geom2[:ncon], dtype=int)
+        gt, gc = C_['g_tool'], C_['g_cart']
+        sel = np.flatnonzero((gt[g1] & gc[g2]) | (gc[g1] & gt[g2]))
+        if sel.size == 0:
+            return 0.0
+        p0 = d.xpos[C_['base']]; tau = 0.0; f6 = C_['f6']
+        for i in sel:
+            con = d.contact[int(i)]
+            mujoco.mj_contactForce(m, d, int(i), f6)
+            Fw = con.frame.reshape(3, 3).T @ f6[0:3]          # force of geom1 on geom2 (world)
+            F = Fw if gc[g2[i]] else -Fw                       # the force on the cart
+            r = con.pos - p0
+            tau += float(r[0]*F[1] - r[1]*F[0])
+        return tau
+
+    def _caster_align_torque(self):
+        # 2026-11-28: the alignment law's counter torque for this physics step (None when /mujoco/caster_align is unset). Every step: the cart's
+        # forward speed v = the velocity of the rear-axle mid-point ("cart/base_link" frame origin, mj_objectVelocity XBODY, world frame) along
+        # the cart's forward axis. The forward axis is the cart MODEL's -x: the casters sit at model x -0.91, the handle at +0.255, and the
+        # playground (V18) places the cart at euler 0 0 pi, the nodes take the MPC's cart yaw as the model's yaw + pi (bhand_dem_pose_V24_78).
+        # rho from z and v (below), then z advanced by one Euler step dt = the physics time step; tau_hand (_caster_align_tau_hand, the
+        # previous step's contacts) low-passed with a time constant of 0.02 s, because contact forces of the prongs on the handle are
+        # impulsive by nature (contacts opening and closing at 1 kHz); returned -(1 - rho) tau_hand_filtered. One-time debug line at the first
+        # step with |v| > 0.05 m/s: v, z, mu, rho, tau_hand (raw and filtered), the forward axis (a cart pushed forward must show v > 0, z -> +1).
+        C_ = self._caster_align_cfg()
+        if C_ is None:
+            return None
+        m = self.mj_model._model; d = self.mj_data._data; base = C_['base']; v6 = C_['v6']
+        v, _w, fx, fy, n = self._cart_planar_motion(m, d, base, v6)   # 2026-11-28: moved into a helper (same operations), shared with _rear_line_torque
+        z = C_['z']
+        mu, rho = self._align_rho(z, v, C_['A_rev'], C_['A_fwd'], C_['c0'])
+        C_['z'] = self._align_z_step(z, v, C_['dt'], C_['s0'])
+        tau_raw = self._caster_align_tau_hand(m, d, C_)
+        C_['tau_f'] += (C_['dt']/(C_['tc'] + C_['dt']))*(tau_raw - C_['tau_f'])
+        if C_['dbg'] and abs(v) > 0.05:
+            C_['dbg'] = False
+            rospy.loginfo("MuJoCo engine: caster alignment law (first step with |v| > 0.05 m/s, t %.3f s): v %+.4f m/s, z %+.4f, mu %.4f, rho %.4f,"
+                          " tau_hand %+.4f N m (raw %+.4f), forward axis (%+.3f, %+.3f), counter torque %+.4f N m"
+                          % (float(d.time), v, z, mu, rho, C_['tau_f'], tau_raw, fx/n, fy/n, -(1.0 - rho)*C_['tau_f']))
+        return float(-(1.0 - rho)*C_['tau_f'])
+
+    @staticmethod
+    def _cart_planar_motion(m, d, base, v6):
+        # 2026-11-28: (v, w, fx, fy, n) of the cart: v its forward speed = the velocity of the rear-axle mid-point ("cart/base_link" frame
+        # origin, mj_objectVelocity XBODY, world frame) along the cart's forward axis, w its yaw rate (world z), (fx, fy) the forward axis
+        # (not normalised; n its length). The forward axis is the cart MODEL's -x (see _caster_align_torque). Moved here from
+        # _caster_align_torque (the same operations), so the alignment law and the rear wheels' line contact share one sign logic.
+        mujoco.mj_objectVelocity(m, d, mujoco.mjtObj.mjOBJ_XBODY, base, v6, 0)   # [ang; lin], world frame, at the body frame origin
+        R = d.xmat[base].reshape(3, 3); fx, fy = -R[0, 0], -R[1, 0]; n = np.hypot(fx, fy)
+        v = float((v6[3]*fx + v6[4]*fy)/n) if n > 1e-9 else 0.0
+        return v, float(v6[2]), fx, fy, n
+
+    @staticmethod
+    def _line_static_factor(rate, r_s, w_s=0.05):
+        # 2026-11-28: the line contact's static friction factor 1 + (r_s - 1) exp(-(rate / w_s)^2): r_s (static over kinetic) at rate 0,
+        # -> 1 for |rate| >> w_s (rad/s).
+        return 1.0 + (r_s - 1.0)*np.exp(-(rate/w_s)**2)
+
+    @staticmethod
+    def _rear_line_torques(v, w, ys, M_r, a, eps):
+        # 2026-11-28: the rear wheels' scrub torques on the cart about the vertical, one per wheel at the lateral offset y (cart frame, left
+        # positive): heading rate w, rolling speed v - w y, tau = -M_r w a / sqrt((w a)^2 + (v - w y)^2 + eps^2) (caster_model_V4.rear_scrub_np).
+        return np.array([-M_r*w*a/np.sqrt((w*a)**2 + (v - w*y)**2 + eps**2) for y in ys])
+
+    @staticmethod
+    def _ou_make(sigma, tau, seed, n, dt=0.01):
+        # 2026-11-28: an Ornstein-Uhlenbeck process of n independent channels (mean 0, standard deviation sigma, correlation time tau) on a grid
+        # of dt, from numpy's default_rng(seed) (the start value from the stationary law, default_rng(seed + 1000003)), as _scrub_noise_factors.
+        a_ = float(np.exp(-dt/tau))
+        return dict(a=a_, b=sigma*float(np.sqrt(1.0 - a_*a_)), dt=dt, rng=np.random.default_rng(seed),
+                    seq=[sigma*np.random.default_rng(seed + 1000003).standard_normal(n)])
+
+    @staticmethod
+    def _ou_at(S, k):
+        # 2026-11-28: the k-th sample (k >= 0) of an _ou_make process (the sequence extended as needed; the same seed: the same sequence).
+        n = len(S['seq'][0])
+        while len(S['seq']) <= k:
+            S['seq'].append(S['a']*S['seq'][-1] + S['b']*S['rng'].standard_normal(n))
+        return S['seq'][k]
+
+    def _line_contact_cfg(self):
+        # 2026-11-28 (user: "the actual wheels (front and rear) are cylinders having a line contact and not 2D discs having a point contact";
+        # tread width of the rear wheels and of the casters 1 inch, hard rubber): optional WHEEL LINE CONTACT in the plant (the MPC's own
+        # variant: cart_mpc_V32_3_24 / caster_model_V4, set entries mpc_rear_scrub_M and mpc_scrub_M0). A tread of width b under the load N
+        # with friction mu resists a change of heading with M = mu N b / 4 (mu 0.51, b 0.0254 m: rear wheels 0.205 N m each, casters 0.19 N m
+        # each). The simulated wheels are ellipsoids (point contact, no torsional friction): the only scrub was the engine's torque on the
+        # caster hubs (_apply_caster_scrub), none on the rear wheels. rosparam "/mujoco/wheel_line_contact" = [M_rear, M_caster, r_s, sigma_h,
+        # seed] (optionally + [a_rear, eps_rear], default 0.04 m, 0.03 m/s), read once here (None when unset or unusable):
+        #   L1 REAR-WHEEL SCRUB: a yaw torque on "cart/base_link" (through _cart_yaw_write, ADDED to the random yaw torque and the alignment
+        #      law's torque), per rear wheel ("cart/whl/RL_link", "cart/whl/RR_link", at the lateral offset y_i from the rear-axle mid-point,
+        #      taken from the bodies' positions at every step): tau_i = -M_rear f_s(w) w a / sqrt((w a)^2 + (v - w y_i)^2 + eps^2), w the cart's
+        #      yaw rate, v its forward speed (_cart_planar_motion), a, eps = a_rear, eps_rear (the MPC's mpc_scrub_a, mpc_scrub_eps: 0.04,
+        #      0.03; NOTE the model's caster_scrub_eps of the per-hub law is 0.001).
+        #   L2 CASTER SCRUB SIZE: in the per-hub law the model's caster_scrub_M0 is replaced by M_caster (per caster); the noisy scrub's, the
+        #      flip scrub's and the alignment law's factors still multiply it.
+        #   L3 STATIC FRICTION: the per-hub scrub x f_s(phi_dot), the rear wheels' x f_s(w): f_s = 1 + (r_s - 1) exp(-(rate / 0.05)^2)
+        #      (_line_static_factor; r_s = static over kinetic, e.g. 1.3).
+        #   L4 UNPREDICTABLE FLIP DIRECTION: real casters, after a reversal, swing round in a direction set by small misalignments; the simulated
+        #      ones start exactly aligned and flip the way the kinematics dictate. A small independent Ornstein-Uhlenbeck torque on each caster
+        #      hub about the vertical (standard deviation sigma_h N m, correlation time 0.3 s, default_rng(seed), on a 10 ms grid of simulated
+        #      time from the start of the simulation = the first physics step), added to the hub's scrub torque.
+        # L2-L4 need the per-hub scrub law (the model's caster_scrub_* numerics); without it only L1 is applied (logged). Not available with the
+        # cart-rate scrub law ("caster_scrub_law" = 1 writes the cart body's torque): a warning, None. Unset (default): None, nothing computed.
+        # One-time debug line at the first step with |w| > 0.05 rad/s: v, w, the rear wheels' rolling speeds and torques, the hubs' noise.
+        if hasattr(self, '_lcontact'):
+            return self._lcontact
+        self._lcontact = None
+        try: p_ = rospy.get_param('/mujoco/wheel_line_contact', None)
+        except Exception: p_ = None
+        if not p_:
+            return None
+        sc = getattr(self, '_scrub', None)
+        if sc is not None and sc[5] == 1:
+            rospy.logwarn("MuJoCo engine: /mujoco/wheel_line_contact ignored (the cart-rate scrub law uses the cart body's torque)")
+            return None
+        try:
+            q = [float(x) for x in p_]
+            if len(q) not in (5, 7): raise ValueError('expected [M_rear, M_caster, r_s, sigma_h, seed] (+ [a_rear, eps_rear]), got %d numbers' % len(q))
+            M_r, M_c, r_s, sig_h, seed = q[0], q[1], q[2], q[3], int(round(q[4]))
+            a_r, eps_r = (q[5], q[6]) if len(q) == 7 else (0.04, 0.03)
+            if not (M_r >= 0 and M_c >= 0 and r_s > 0 and sig_h >= 0 and a_r > 0 and eps_r > 0): raise ValueError('M_rear, M_caster, sigma_h >= 0; r_s, a, eps > 0 (%r)' % (q,))
+            m = self.mj_model._model; base = m.body('cart/base_link').id
+            wheels = [m.body('cart/whl/RL_link').id, m.body('cart/whl/RR_link').id]
+            n_h = len(sc[3]) if sc is not None else 0
+            self._lcontact = dict(M_rear=M_r, M_caster=M_c, r_s=r_s, w_s=0.05, sigma_h=sig_h, seed=seed, a=a_r, eps=eps_r, base=base,
+                                  wheels=wheels, hubs=n_h > 0, hn=self._ou_make(sig_h, 0.3, seed, max(n_h, 1)), hn_t0=None,
+                                  hn_last=None, v6=np.zeros(6), dbg=True)
+            rospy.loginfo("MuJoCo engine: wheel line contact: rear wheels M %.3f N m each (a %.3f m, eps %.3f m/s); %s; static factor r_s %.2f"
+                          " (w_s 0.05 rad/s); hub noise sigma %.3f N m, correlation 0.30 s, seed %d"
+                          % (M_r, a_r, eps_r, ('casters M0 %.3f N m each (replaces the model value %.3f) on %d hubs' % (M_c, sc[0], n_h)) if n_h > 0
+                             else 'NO per-hub caster scrub in the model: M_caster, the casters static factor and the hub noise not applied', r_s, sig_h, seed))
+        except Exception as e_:
+            self._lcontact = None
+            rospy.logwarn("MuJoCo engine: /mujoco/wheel_line_contact not applied (%r)" % (e_,))
+        return self._lcontact
+
+    def _line_hub_noise(self, C_, t):
+        # 2026-11-28: the caster hubs' random torques (N m, one per hub) at the simulated time t (L4 of _line_contact_cfg): the OU sample of the
+        # 10 ms grid cell of t, counted from the first call (the first physics step). Stored for the debug line.
+        if C_['hn_t0'] is None:
+            C_['hn_t0'] = t
+        k = max(0, int((t - C_['hn_t0'])/C_['hn']['dt']))
+        C_['hn_last'] = self._ou_at(C_['hn'], k)
+        return C_['hn_last']
+
+    def _rear_line_torque(self):
+        # 2026-11-28: the rear wheels' line-contact scrub torque on the cart for this physics step (L1 of _line_contact_cfg; None when unset):
+        # the sum over "cart/whl/RL_link", "cart/whl/RR_link" of -M_rear f_s(w) w a / sqrt((w a)^2 + (v - w y_i)^2 + eps^2), y_i the wheel
+        # centre's offset from the rear-axle mid-point along the cart's left axis (the forward axis rotated by +90 deg about the vertical).
+        C_ = self._line_contact_cfg()
+        if C_ is None:
+            return None
+        m = self.mj_model._model; d = self.mj_data._data; base = C_['base']
+        v, w, fx, fy, n = self._cart_planar_motion(m, d, base, C_['v6'])
+        if n > 1e-9:
+            lx, ly = -fy/n, fx/n
+            p0 = d.xpos[base]; ys = [float((d.xpos[b][0] - p0[0])*lx + (d.xpos[b][1] - p0[1])*ly) for b in C_['wheels']]
+        else:
+            ys = [0.0, 0.0]
+        fs = self._line_static_factor(w, C_['r_s'], C_['w_s'])
+        tq = fs*self._rear_line_torques(v, w, ys, C_['M_rear'], C_['a'], C_['eps'])
+        if C_['dbg'] and abs(w) > 0.05:
+            C_['dbg'] = False
+            hn = C_['hn_last']
+            rospy.loginfo("MuJoCo engine: wheel line contact (first step with |w| > 0.05 rad/s, t %.3f s): v %+.4f m/s, w %+.4f rad/s; rear wheels"
+                          " y %+.4f / %+.4f m, rolling %+.4f / %+.4f m/s, torques %+.5f / %+.5f N m (static factor %.4f); hub noise %s N m"
+                          % (float(d.time), v, w, ys[0], ys[1], v - w*ys[0], v - w*ys[1], tq[0], tq[1], fs,
+                             'none' if hn is None or not C_['hubs'] else ' / '.join('%+.5f' % x for x in hn)))
+        return float(tq.sum())
 
     def _scrub_noise_factors(self, t, n):
         # 2026-11-24 (user: "Can we vary the sliding coefficient to encourage flipping the casters noisily? That might show which
@@ -740,6 +1113,7 @@ class Mujoco_Engine:
             steps = round(1/self._rate_Hz/self.mj_model._model.opt.timestep)
             for i in range(steps):
                 self._apply_caster_scrub()   # 2026-11-15: caster scrub torque (only if the model defines it)
+                self._apply_cart_yaw_noise()   # 2026-11-28: optional random yaw torque on the cart (/mujoco/cart_yaw_torque_noise; off by default)
                 mujoco.mj_step(self.mj_model._model, self.mj_data._data)
                 self._log_yaw_forces()   # 2026-11-18: optional base yaw force log (MJ_YAW_FORCE_LOG; off by default)
             

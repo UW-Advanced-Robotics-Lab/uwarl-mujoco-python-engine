@@ -133,6 +133,36 @@ class ControlCommand(object):
                 step = self._acc_lim[k]*dt_sp
                 self._sp_lim[k] += min(max(vel_cmd[k] - self._sp_lim[k], -step), step)
             vel_cmd = list(self._sp_lim)
+        # 2026-11-28 (user: "Find why the carts' control models' behavior differs so much from the actual plant" -> the MuJoCo counterfactuals,
+        # "Step 1 can be done now"): optional BASE VELOCITY DISTURBANCE, as measured on the robot (runs 2026_11_27_1-4: after the best
+        # linear fit to its command the base's velocity keeps a residual of 0.03-0.05 m/s (x), 0.03-0.07 m/s (y), 0.05-0.08 rad/s (yaw),
+        # about half of the yaw rate's power in 0.5-1.5 Hz; the MuJoCo base has none). rosparam "/mujoco/summit_vel_noise" =
+        # [rms_x (m/s), rms_y (m/s), rms_yaw (rad/s), f0 (Hz), zeta, seed]: per base axis an independent band-limited noise n(t) is ADDED to
+        # the velocity set-point (base frame, after the acceleration ceiling, before the PID): white noise through a second-order resonance
+        # (centre f0, damping zeta), scaled to the given rms, on a 10 ms grid of the time since the controller's first hold request
+        # (stall_t0, as the base stalls), drawn from numpy's default_rng(seed): the SAME seed gives the SAME disturbance in every run.
+        # The PID's own lag attenuates it (about x 0.6-0.8 at 0.9 Hz in y / yaw), so the delivered residual is smaller than the given rms.
+        # Unset (default), before the first hold request, or during a simulated stall: nothing added (the behaviour before, unchanged).
+        if not hasattr(self, '_vnoise'):
+            self._vnoise = None
+            try: p_ = rospy.get_param('/mujoco/summit_vel_noise', None)
+            except Exception: p_ = None
+            if p_:
+                rms = [float(v) for v in p_[0:3]]; f0, zeta, seed = float(p_[3]), float(p_[4]), int(p_[5]); dtn = 0.01; n_ = 60000   # 600 s
+                rng = np.random.default_rng(seed); w0 = 2.0*pi*f0; seq = np.zeros((n_, 3))
+                for k_ in range(3):
+                    wn = rng.standard_normal(n_ + 2000); x_ = 0.0; v_ = 0.0; o_ = np.zeros(n_ + 2000)
+                    for i_ in range(n_ + 2000):   # semi-implicit Euler of x'' + 2 zeta w0 x' + w0^2 x = white noise
+                        v_ += dtn*(-2.0*zeta*w0*v_ - w0*w0*x_) + wn[i_]; x_ += dtn*v_; o_[i_] = x_
+                    o_ = o_[2000:]; o_ = o_ - o_.mean(); seq[:, k_] = rms[k_]*o_/max(o_.std(), 1e-12)
+                self._vnoise = dict(seq=seq, dt=dtn, n=n_)
+                rospy.loginfo("MuJoCo engine: base velocity disturbance: rms x %.3f m/s, y %.3f m/s, yaw %.3f rad/s, resonance %.2f Hz (zeta %.2f), seed %d, from the first hold request"
+                              % (rms[0], rms[1], rms[2], f0, zeta, seed))
+        if self._vnoise is not None and getattr(self, 'stall_t0', None) is not None and not getattr(self, '_stall_in', False):
+            t_rel_n = rospy.Time().now().to_time() - self.stall_t0
+            if t_rel_n >= 0.0:
+                nz_ = self._vnoise['seq'][int(t_rel_n/self._vnoise['dt']) % self._vnoise['n']]
+                vel_cmd = [vel_cmd[0] + float(nz_[0]), vel_cmd[1] + float(nz_[1]), vel_cmd[2] + float(nz_[2])]
         # Convert the local velocities into the stationary initial base-frame.
         SP_x = vel_cmd[0]*cos(yaw_angle)-vel_cmd[1]*sin(yaw_angle)
         SP_y = vel_cmd[0]*sin(yaw_angle)+vel_cmd[1]*cos(yaw_angle)
